@@ -84,17 +84,19 @@ function mdToHtml(md) {
   // Also drop the immediately-following contact line if present (single line
   // of plain text under the H1, often "City | phone | email | linkedin").
   md = md.replace(/^#\s+.+\n+/, '');
-  md = md.replace(/^(?!#)([^\n]+)\n+/, ''); // strip first non-heading line
+  md = md.replace(/^(?:(?!#)[^\n]+\n?)+/, ''); // strip the WHOLE header block (tagline, contact, langs)
 
   const out = [];
   let inList = false;
   let inPara = false;
   let paraBuf = [];
 
+  let entryOpen = false;
   const closeList = () => { if (inList) { out.push('</ul>'); inList = false; } };
   const closePara = () => {
     if (inPara) { out.push(`<p>${inline(paraBuf.join(' '))}</p>`); paraBuf = []; inPara = false; }
   };
+  const closeEntry = () => { if (entryOpen) { out.push('</div>'); entryOpen = false; } };
 
   for (const raw of md.split('\n')) {
     const line = raw.replace(/\s+$/, '');
@@ -103,14 +105,17 @@ function mdToHtml(md) {
 
     let m;
     if ((m = line.match(/^###\s+(.+)$/))) {
-      closeList(); closePara();
+      // New experience entry → wrap heading + its content in an unbreakable block.
+      closeList(); closePara(); closeEntry();
+      out.push('<div class="entry">');
       out.push(`<h3>${inline(m[1])}</h3>`);
+      entryOpen = true;
     } else if ((m = line.match(/^##\s+(.+)$/))) {
-      closeList(); closePara();
+      closeList(); closePara(); closeEntry();
       out.push(`<h2>${inline(m[1])}</h2>`);
     } else if ((m = line.match(/^#\s+(.+)$/))) {
       // Treat any further H1 as an H2-equivalent
-      closeList(); closePara();
+      closeList(); closePara(); closeEntry();
       out.push(`<h2>${inline(m[1])}</h2>`);
     } else if ((m = line.match(/^[-*]\s+(.+)$/))) {
       closePara();
@@ -124,6 +129,7 @@ function mdToHtml(md) {
   }
   closeList();
   closePara();
+  closeEntry();
   return out.join('\n');
 }
 
@@ -147,7 +153,9 @@ function renderHtml(profile, body) {
     font-size: 10.5pt;
     color: #1a1a1a;
     line-height: 1.45;
-    padding: 36px 44px;
+    padding: 0;
+    orphans: 3;
+    widows: 3;
   }
   h1 { font-size: 20pt; font-weight: 700; letter-spacing: -0.3px; margin-bottom: 2px; }
   .tagline { font-size: 10.5pt; color: #444; margin-bottom: 4px; font-style: italic; }
@@ -162,11 +170,15 @@ function renderHtml(profile, body) {
     border-bottom: 1.5px solid #d0d0d0;
     padding-bottom: 3px;
     margin: 16px 0 8px;
+    break-after: avoid;          /* keep a section heading with its first content */
+    page-break-after: avoid;
   }
-  h3 { font-size: 10.5pt; font-weight: 700; margin-top: 12px; margin-bottom: 2px; }
+  h3 { font-size: 10.5pt; font-weight: 700; margin-top: 12px; margin-bottom: 2px; break-after: avoid; page-break-after: avoid; }
+  /* Let entries flow across pages, but never orphan a heading or split a bullet. */
+  .entry { margin-bottom: 4px; }
   p { margin: 4px 0 6px; }
   ul { padding-left: 16px; margin: 4px 0 6px; }
-  li { margin-bottom: 3px; font-size: 10pt; }
+  li { margin-bottom: 3px; font-size: 10pt; break-inside: avoid; page-break-inside: avoid; }
   strong { font-weight: 700; }
   em { font-style: italic; }
   code { font-family: 'SF Mono', ui-monospace, monospace; font-size: 9.5pt; background: #f4f4f4; padding: 0 3px; border-radius: 2px; }
@@ -187,24 +199,46 @@ ${body}
 // ─── Main ────────────────────────────────────────────────────────────────────
 
 async function main() {
-  if (!existsSync(CV_FILE)) {
-    console.error(`✖ ${CV_FILE} not found. Create cv.md before running this script.`);
+  // Optional overrides (backward-compatible):
+  //   --cv <path>   render a tailored markdown instead of root cv.md
+  //   --out <name>  output PDF filename (under output/), e.g. cv-loopio.pdf
+  const argv = process.argv.slice(2);
+  const argOf = (n) => { const i = argv.indexOf(n); return i >= 0 ? argv[i + 1] : null; };
+  const cvFile = argOf('--cv') ? join(ROOT, argOf('--cv')) : CV_FILE;
+
+  if (!existsSync(cvFile)) {
+    console.error(`✖ ${cvFile} not found. Create the CV markdown before running this script.`);
     process.exit(1);
   }
 
   const profile = loadProfile();
-  const md = readFileSync(CV_FILE, 'utf8');
+  const md = readFileSync(cvFile, 'utf8');
+  // Use the CV's own role line (first line after the H1 name) as the tagline,
+  // so the per-offer tailored title shows instead of the generic profile headline.
+  const lines = md.split('\n');
+  let cvTagline = '';
+  const h1i = lines.findIndex(l => /^#\s+/.test(l));
+  if (h1i >= 0) {
+    for (let i = h1i + 1; i < lines.length; i++) {
+      const s = lines[i].trim();
+      if (!s) continue;
+      if (s.startsWith('#')) break;
+      cvTagline = s; break;
+    }
+  }
+  const prof = { ...profile, headline: cvTagline || profile.headline };
   const body = mdToHtml(md);
-  const html = renderHtml(profile, body);
+  const html = renderHtml(prof, body);
 
   const htmlPath = join(OUTPUT_DIR, 'cv.html');
   writeFileSync(htmlPath, html, 'utf8');
   console.log(`HTML written: ${htmlPath}`);
 
-  // Filename: kebab(full_name)-cv.pdf, with a generic fallback when the
-  // profile is empty (so downstream consumers can still resolve a path).
+  // Filename: --out wins; else kebab(full_name)-cv.pdf, with a generic fallback
+  // when the profile is empty (so downstream consumers can still resolve a path).
   const slug = profile.full_name ? kebabCase(profile.full_name) : '';
-  const pdfName = slug ? `${slug}-cv.pdf` : 'cv.pdf';
+  const outArg = argOf('--out');
+  const pdfName = outArg ? outArg.replace(/[^a-zA-Z0-9._-]/g, '') : (slug ? `${slug}-cv.pdf` : 'cv.pdf');
   const pdfPath = join(OUTPUT_DIR, pdfName);
 
   const browser = await chromium.launch({ headless: true });
@@ -215,7 +249,9 @@ async function main() {
     await page.pdf({
       path: pdfPath,
       format: 'Letter',
-      margin: { top: '0', right: '0', bottom: '0', left: '0' },
+      // Real margins on EVERY page (top space = header breathing room) instead of
+      // body padding, which only spaces the first page.
+      margin: { top: '16mm', right: '15mm', bottom: '14mm', left: '15mm' },
       printBackground: true,
     });
   } finally {

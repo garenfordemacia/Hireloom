@@ -11,7 +11,7 @@
 import http from 'http';
 import https from 'https';
 import fs from 'fs/promises';
-import { readFileSync } from 'fs';
+import { readFileSync, existsSync } from 'fs';
 import path from 'path';
 import zlib from 'zlib';
 import crypto from 'crypto';
@@ -28,6 +28,12 @@ import { makeSafeResolver } from './lib/path-safety.mjs';
 import { readJsonBody, MAX_BODY_BYTES } from './lib/http-utils.mjs';
 import { buildGmailStatus } from './lib/gmail-status.mjs';
 import { makeErrorLogger } from './lib/error-log.mjs';
+import { loadApprovals, saveApprovals, appendApplyQueue, updateTrackerStatus } from '../auto-lib.mjs';
+
+// ── SAFETY: the autopilot NEVER clicks Submit unless the user explicitly opts in.
+// Default = fill the form and stop, leaving it open for human review + manual submit
+// (per the project's ethical rule). Set AUTOPILOT_ALLOW_SUBMIT=true in .env to allow auto-submit.
+const AUTOPILOT_ALLOW_SUBMIT = process.env.AUTOPILOT_ALLOW_SUBMIT === 'true';
 
 const PORT = Number(process.env.PORT || 4747);
 // Bind to loopback by default; opt-in to LAN exposure via HOST=0.0.0.0
@@ -1220,18 +1226,23 @@ async function runAutoApply() {
           }
         }
 
-        // Submit if auto mode
-        if (autoApplyState.mode === 'auto' && filled) {
+        // Submit ONLY if explicitly allowed (safe-by-default: never auto-submit).
+        if (autoApplyState.mode === 'auto' && filled && AUTOPILOT_ALLOW_SUBMIT) {
           autoApplyState.current.step = 'Submitting application';
           const submitBtn = page.locator('button[type="submit"], input[type="submit"], button:has-text("Submit"), button:has-text("Apply"), button:has-text("Send")').first();
           await submitBtn.click({ timeout: 5000 }).catch(() => {});
           await page.waitForTimeout(2000);
+          await updateApplicationStatus(item.num, 'Applied').catch(() => {});
+          pushCompleted({ num: item.num, company: item.company, status: 'submitted' });
+          await page.close();
+        } else {
+          // Filled but NOT submitted — leave the form OPEN so you review + submit yourself.
+          autoApplyState.current.step = filled
+            ? 'Rempli — à relire et soumettre toi-même (NON soumis)'
+            : 'Aucun champ de formulaire trouvé';
+          pushCompleted({ num: item.num, company: item.company, status: filled ? 'filled' : 'failed' });
+          // page intentionally left open for manual review
         }
-
-        // Mark as Applied in tracker
-        await updateApplicationStatus(item.num, 'Applied').catch(() => {});
-        pushCompleted({ num: item.num, company: item.company, status: 'success' });
-        await page.close();
       } catch (err) {
         pushCompleted({ num: item.num, company: item.company, status: 'failed', error: err.message.substring(0, 100) });
       }
@@ -1426,6 +1437,15 @@ async function runAutopilot() {
                   await page.close().catch(() => {});
                   continue;
                 }
+              }
+
+              // SAFE-BY-DEFAULT: never auto-submit unless explicitly allowed.
+              if (!AUTOPILOT_ALLOW_SUBMIT) {
+                addLog(app.num, app.company, app.role, 'filled', 'Rempli — STOP avant Submit (relecture + soumission manuelle requise)', url);
+                autopilotState.filled = (autopilotState.filled || 0) + 1;
+                sessionSkipped.add(String(app.num));
+                await page.close().catch(() => {});
+                continue;
               }
 
               autopilotState.currentStep = 'Submitting at ' + app.company;
@@ -2549,6 +2569,26 @@ async function fillAshbyForm(page, profile) {
       if (await el.isVisible({ timeout: 2000 })) { await el.fill(value); filled = true; }
     } catch {}
   };
+
+  // Ashby hides the application form behind an "Apply for this job" button on the
+  // posting page. Reveal it first, otherwise there are 0 fields to fill.
+  try {
+    const formVisible = await page.locator('input[type="email"], input[type="file"]').first().isVisible({ timeout: 1500 }).catch(() => false);
+    if (!formVisible) {
+      const applyBtn = page.locator(
+        'a:has-text("Apply for this job"), button:has-text("Apply for this job"), ' +
+        'a:has-text("Apply Now"), button:has-text("Apply Now"), ' +
+        '[data-testid="apply-button"], a[href*="/application"]'
+      ).first();
+      if (await applyBtn.isVisible({ timeout: 2500 }).catch(() => false)) {
+        await applyBtn.click({ timeout: 4000 }).catch(() => {});
+        await page.waitForLoadState('networkidle', { timeout: 8000 }).catch(() => {});
+        await page.locator('input[type="email"], input[name*="name" i], input[type="file"]')
+          .first().waitFor({ timeout: 8000 }).catch(() => {});
+      }
+    }
+  } catch {}
+
   await tryFill('input[name*="name" i]:not([name*="last"]):not([name*="company"])', profile.full_name);
   await tryFill('input[name*="email" i], input[type="email"]', profile.email);
   await tryFill('input[name*="phone" i], input[type="tel"]', profile.phone);
@@ -7860,7 +7900,7 @@ async function handleRequest(req, res) {
       }
       if (!queue.length) return sendJsonError(res, 400, 'no valid URLs found in reports');
 
-      const safeMode = mode === 'manual' ? 'manual' : 'auto';
+      const safeMode = mode === 'auto' ? 'auto' : 'manual';   // default = fill-only (never submit)
       autoApplyState = { active: true, mode: safeMode, queue, current: null, completed: [], startedAt: new Date().toISOString(), stoppable: true };
       setFastPolling(true);
 
@@ -8005,6 +8045,133 @@ async function handleRequest(req, res) {
   if (pathname === '/api/pipeline/status') {
     res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
     res.end(JSON.stringify(getPipelineStatus()));
+    return;
+  }
+
+  // ── API: CV validation gate (dashboard mirror of the Telegram "✅ Valider CV") ──
+  if (pathname === '/api/cv/pending') {
+    const ap = loadApprovals();
+    const offers = Object.values(ap.offers || {})
+      .filter(o => ['approved', 'cv_rework', 'queued'].includes(o.status))
+      .map(o => ({
+        num: o.num, company: o.company, role: o.role, score: o.score,
+        status: o.status, url: o.url || '',
+        has_pdf: !!(o.cv_pdf && existsSync(path.join(ROOT, o.cv_pdf))),
+      }))
+      .sort((a, b) => (Number(b.score) || 0) - (Number(a.score) || 0));
+    res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+    res.end(JSON.stringify({ offers }));
+    return;
+  }
+
+  if (pathname === '/api/cv/file') {
+    const num = urlObj.searchParams.get('num');
+    const o = (loadApprovals().offers || {})[String(num)];
+    if (!o || !o.cv_pdf) return sendJsonError(res, 404, 'no CV for this offer');
+    try {
+      const buf = await fs.readFile(path.join(ROOT, o.cv_pdf));
+      res.writeHead(200, { 'Content-Type': 'application/pdf', 'Content-Disposition': `inline; filename="cv-${num}.pdf"` });
+      res.end(buf);
+    } catch { sendJsonError(res, 404, 'CV file missing'); }
+    return;
+  }
+
+  if (pathname === '/api/cv/validate' && req.method === 'POST') {
+    try {
+      const { num } = await readJsonBody(req);
+      const ap = loadApprovals();
+      const o = (ap.offers || {})[String(num)];
+      if (!o) return sendJsonError(res, 404, 'offer not found');
+      o.cv_validated = true; o.status = 'queued';
+      let activated = false;
+      if (o.cv_pdf) {
+        try { await fs.copyFile(path.join(ROOT, o.cv_pdf), path.join(ROOT, 'output', 'cv.pdf')); activated = true; } catch {}
+      }
+      saveApprovals(ap);
+      appendApplyQueue(o);
+      updateTrackerStatus(o.num, 'Evaluated', { note: `CV valide (dashboard). ${o.note || ''}`.trim() });
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: true, activated }));
+    } catch (err) { sendJsonError(res, 400, 'validate failed', err); }
+    return;
+  }
+
+  if (pathname === '/api/cv/rework' && req.method === 'POST') {
+    try {
+      const { num, instructions } = await readJsonBody(req);
+      if (!num || !instructions) return sendJsonError(res, 400, 'num + instructions required');
+      const ap = loadApprovals();
+      const o = (ap.offers || {})[String(num)];
+      if (o) { o.status = 'cv_rework'; saveApprovals(ap); }
+      const child = spawn('node', [path.join(ROOT, 'premium-review.mjs'), '--num', String(num), '--instructions', String(instructions)],
+        { cwd: ROOT, detached: true, stdio: 'ignore' });
+      child.unref();
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: true }));
+    } catch (err) { sendJsonError(res, 400, 'rework failed', err); }
+    return;
+  }
+
+  if (pathname === '/cv-validation') {
+    res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+    res.end(`<!DOCTYPE html><html lang="fr"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>CV à valider — Hireloom</title>
+<style>
+  :root{--bg:#0f1115;--card:#1a1d24;--mut:#8a93a6;--ok:#2ecc71;--warn:#f1c40f;--line:#272b34;--txt:#e6e9ef}
+  *{box-sizing:border-box} body{margin:0;background:var(--bg);color:var(--txt);font-family:-apple-system,Segoe UI,Roboto,sans-serif;padding:24px}
+  h1{font-size:20px;margin:0 0 4px} .sub{color:var(--mut);font-size:13px;margin-bottom:20px}
+  .card{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:16px;margin-bottom:14px}
+  .row{display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap}
+  .co{font-weight:700;font-size:15px} .role{color:var(--mut);font-size:13px}
+  .badge{font-size:12px;padding:2px 8px;border-radius:20px;background:#222936;color:var(--mut)}
+  .score{font-weight:700} .q{color:var(--ok)} .p{color:var(--warn)}
+  button,a.btn{cursor:pointer;border:1px solid var(--line);background:#222936;color:var(--txt);border-radius:8px;padding:8px 12px;font-size:13px;text-decoration:none;display:inline-block}
+  button.primary{background:var(--ok);color:#06210f;border-color:var(--ok);font-weight:700}
+  .actions{display:flex;gap:8px;margin-top:12px;flex-wrap:wrap}
+  .rework{margin-top:10px;display:none;gap:8px} .rework input{flex:1;min-width:180px;background:#0f1320;border:1px solid var(--line);color:var(--txt);border-radius:8px;padding:8px}
+  .empty{color:var(--mut);text-align:center;padding:40px}
+  .toast{position:fixed;bottom:20px;left:50%;transform:translateX(-50%);background:#222936;border:1px solid var(--line);padding:10px 16px;border-radius:10px;display:none}
+</style></head><body>
+<h1>📄 CV à valider</h1>
+<div class="sub">Relis le CV, puis valide pour l'envoyer dans la file d'attente (et armer l'autopilot), ou demande une retouche. Rien ne part sans ta validation.</div>
+<div id="list"><div class="empty">Chargement…</div></div>
+<div class="toast" id="toast"></div>
+<script>
+const $=s=>document.querySelector(s);
+function toast(m){const t=$('#toast');t.textContent=m;t.style.display='block';setTimeout(()=>t.style.display='none',2600)}
+async function load(){
+  const r=await fetch('/api/cv/pending');const {offers}=await r.json();
+  const L=$('#list');
+  if(!offers.length){L.innerHTML='<div class="empty">Aucun CV en attente de validation.<br>Valide une offre sur Telegram pour préparer un CV.</div>';return}
+  L.innerHTML=offers.map(o=>{
+    const st=o.status==='queued'?'<span class="badge q">✅ en file</span>':(o.status==='cv_rework'?'<span class="badge p">✏️ retouche en cours</span>':'<span class="badge">à valider</span>');
+    return \`<div class="card" data-num="\${o.num}">
+      <div class="row"><div><div class="co">\${o.company} \${st}</div><div class="role">\${o.role}</div></div>
+      <div class="score">\${o.score}/5</div></div>
+      <div class="actions">
+        \${o.has_pdf?\`<a class="btn" href="/api/cv/file?num=\${o.num}" target="_blank">📄 Ouvrir le PDF</a>\`:'<span class="role">PDF en cours…</span>'}
+        \${o.status!=='queued'?\`<button class="primary" onclick="validate(\${o.num})">✅ Valider</button>
+        <button onclick="toggleRework(\${o.num})">✏️ Retoucher</button>\`:''}
+      </div>
+      <div class="rework" id="rw\${o.num}">
+        <input id="ri\${o.num}" placeholder="ex: plus court, moins IA, mets le PoC en avant">
+        <button onclick="rework(\${o.num})">Envoyer</button>
+      </div>
+    </div>\`}).join('');
+}
+async function validate(num){
+  const r=await fetch('/api/cv/validate',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({num})});
+  const j=await r.json(); toast(j.ok?'✅ Validé → file d\\'attente'+(j.activated?' (CV actif autopilot)':''):'Erreur'); load();
+}
+function toggleRework(num){const e=$('#rw'+num);e.style.display=e.style.display==='flex'?'none':'flex'}
+async function rework(num){
+  const v=$('#ri'+num).value.trim(); if(!v)return;
+  await fetch('/api/cv/rework',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({num,instructions:v})});
+  toast('🔧 Retouche lancée — nouveau PDF dans Telegram dans 2-3 min'); load();
+}
+load(); setInterval(load,15000);
+</script></body></html>`);
     return;
   }
 

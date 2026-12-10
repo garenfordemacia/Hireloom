@@ -87,6 +87,12 @@ data/high-paying-queue.json
 data/high-paying-queue.md
 data/apply-queue.md
 data/pipeline.md.bak
+# Autonomous pipeline state + launchd logs (per-user, offer/PII context)
+data/approvals.json
+data/auto-eval-state.json
+data/telegram-offset.json
+data/launchd-autocycle.log
+data/launchd-listener.log
 # Structured error log (rotates to errors.log.1; both contain stack traces
 # with absolute paths — never commit)
 data/errors.log
@@ -144,3 +150,6 @@ data/launchd-scan.*.log
 data/*.bak-*
 # (literal E + U+F03A, the Win32 encoding of the colon when E:/ leaks into a repo)
 E/
+
+# CV backups (PII) — never commit
+cv.md.bak-*
