@@ -72,13 +72,17 @@ PLIST
 PLIST
 }
 
-load_agents ()   { launchctl unload "$LA/$AUTOCYCLE.plist" 2>/dev/null || true
-                   launchctl unload "$LA/$LISTENER.plist" 2>/dev/null || true
-                   launchctl load "$LA/$AUTOCYCLE.plist"
-                   launchctl load "$LA/$LISTENER.plist"; }
+# Modern launchctl (bootstrap/bootout) — required on macOS 13+ / Darwin 25+,
+# where the legacy `launchctl load/unload` no longer reliably starts KeepAlive agents.
+GUI="gui/$(id -u)"
+load_agents ()   { launchctl bootout "$GUI/$AUTOCYCLE" 2>/dev/null || true
+                   launchctl bootout "$GUI/$LISTENER" 2>/dev/null || true
+                   launchctl bootstrap "$GUI" "$LA/$AUTOCYCLE.plist"
+                   launchctl bootstrap "$GUI" "$LA/$LISTENER.plist"
+                   launchctl kickstart "$GUI/$LISTENER" 2>/dev/null || true; }
 
-unload_agents () { launchctl unload "$LA/$AUTOCYCLE.plist" 2>/dev/null || true
-                   launchctl unload "$LA/$LISTENER.plist" 2>/dev/null || true; }
+unload_agents () { launchctl bootout "$GUI/$AUTOCYCLE" 2>/dev/null || true
+                   launchctl bootout "$GUI/$LISTENER" 2>/dev/null || true; }
 
 case "${1:-install}" in
   install)
